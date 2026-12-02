@@ -671,6 +671,17 @@ def is_connected_row(row):
     # non-connected outcome, treat it as a connected interaction.
     return bool(disp) and disp not in NON_CONNECTED
 
+def connected_flags(status, status2, disp):
+    """Vectorised version of is_connected_row (same rules, ~100x faster on big data)."""
+    def _n(s):
+        return (pd.Series(s).fillna("").astype(str).str.strip().str.lower()
+                .str.replace("_", " ", regex=False).str.split().str.join(" "))
+    st_, st2, d = _n(status), _n(status2), _n(disp)
+    non_vals = {"non-connected", "non connected", "not connected", "disconnected"}
+    explicit_conn = (st_ == "connected") | (st2 == "connected")
+    explicit_non = st_.isin(non_vals) | st2.isin(non_vals)
+    return explicit_conn | (~explicit_non & ~d.isin(NON_CONNECTED) & (d != ""))
+
 def disposition_group(value):
     x = "" if pd.isna(value) else " ".join(str(value).strip().lower().replace("_", " ").split())
     if x in {"b ptp", "b-ptp", "b- ptp", "b -ptp"}:
@@ -772,16 +783,34 @@ REMOVED_HINTS = {_hkey(x) for x in [
     "Loan_number", "Loan Number", "Loan ID", "Name_customer", "Customer Name", "mobile_phone",
     "Mobile Number", "DATE", "Removed Date", "Removal Date"]}
 
+def _sniff_sep(data, enc):
+    """Guess the delimiter from the first lines (fast; avoids the slow python parser)."""
+    try:
+        head = data[:200000].decode(enc, errors="ignore").splitlines()[:30]
+    except Exception:
+        return ","
+    best, best_n = ",", 0
+    for cand in (",", "\t", ";", "|"):
+        counts = [ln.count(cand) for ln in head if ln.strip()]
+        if counts and min(counts) > 0 and min(counts) > best_n:
+            best, best_n = cand, min(counts)
+    return best
+
 def _decode_csv_bytes(data):
     last = None
     for enc in ("utf-8-sig", "utf-8", "cp1252", "latin1"):
         try:
+            sep = _sniff_sep(data, enc)
             try:
-                return pd.read_csv(BytesIO(data), header=None, dtype=object, sep=None,
-                                   engine="python", encoding=enc, skip_blank_lines=True)
+                return pd.read_csv(BytesIO(data), header=None, dtype=object, sep=sep,
+                                   engine="c", encoding=enc, skip_blank_lines=True)
             except pd.errors.ParserError:
-                return pd.read_csv(BytesIO(data), header=None, dtype=object, encoding=enc,
-                                   on_bad_lines="skip")
+                try:
+                    return pd.read_csv(BytesIO(data), header=None, dtype=object, sep=sep,
+                                       engine="c", encoding=enc, on_bad_lines="skip")
+                except Exception:
+                    return pd.read_csv(BytesIO(data), header=None, dtype=object, sep=None,
+                                       engine="python", encoding=enc, on_bad_lines="skip")
         except UnicodeDecodeError as exc:
             last = exc
     raise last or ValueError("Could not decode CSV")
@@ -969,7 +998,7 @@ def prepare(df, source_sheet=""):
     df = df[keep].reset_index(drop=True)
 
     df["Disposition Group"] = df["Disposition"].map(disposition_group)
-    df["Connected_Flag"] = df.apply(is_connected_row, axis=1).astype(int) if len(df) else pd.Series(dtype=int)
+    df["Connected_Flag"] = (connected_flags(df["Status"], df["Status 2"], df["Disposition"]).astype(int).values if len(df) else pd.Series(dtype=int))
     df["Date"] = df["Timestamp"].dt.date
     df["Hour"] = df["Timestamp"].dt.hour
     df["Source Sheet"] = source_sheet
@@ -1035,7 +1064,18 @@ def save_to_db(df, source_sheet, file_name="uploaded workbook"):
         )
     return after - before
 
-def db_data():
+def _db_stamp():
+    """Cheap fingerprint of the database files; changes whenever anything is written."""
+    out = []
+    for suffix in ("", "-wal"):
+        try:
+            stt = os.stat(str(DB_PATH) + suffix)
+            out.append((stt.st_mtime_ns, stt.st_size))
+        except OSError:
+            out.append(None)
+    return tuple(out)
+
+def _db_data_uncached():
     """Load the shared CRM dataset from SQLite and expose the same internal
     column names expected by all reporting modules."""
     with db() as con:
@@ -1059,7 +1099,7 @@ def db_data():
     x["remark"] = x["remark"].fillna("").astype(str).str.strip()
     x["source_sheet"] = x["source_sheet"].fillna("").astype(str).str.strip()
 
-    x["Connected_Flag"] = x.apply(is_connected_row, axis=1).astype(int)
+    x["Connected_Flag"] = connected_flags(x["status"], x["status2"], x["disposition"]).astype(int).values
     x["Non_Connected_Flag"] = 1 - x["Connected_Flag"]
     # Backward-compatible aliases used by the reporting layer.
     x["connected_flag"] = x["Connected_Flag"]
@@ -1068,6 +1108,13 @@ def db_data():
     x["Hour"] = x["timestamp"].dt.hour
 
     return x
+
+@st.cache_data(show_spinner=False, max_entries=2)
+def _db_data_cached(stamp):
+    return _db_data_uncached()
+
+def db_data():
+    return _db_data_cached(_db_stamp())
 
 # ---------------------------
 # Header
@@ -1152,13 +1199,20 @@ def save_allocation(df_alloc, file_name, sheet_name, replace=True):
         con.execute("INSERT INTO import_log(imported_at,file_name,rows_imported,sheet_name) VALUES(?,?,?,?)",(now,file_name,len(rows),sheet_name))
     return len(rows)
 
-def allocation_data():
+def _allocation_data_uncached():
     with db() as con:
         a=pd.read_sql_query("SELECT * FROM allocations ORDER BY loan_id",con)
     if not a.empty:
         for c in ["total_debt","amount_to_pay","next_payment_amount","last_payment_amount","dpd"]: a[c]=pd.to_numeric(a[c],errors="coerce").fillna(0)
         a["loan_id"]=a["loan_id"].fillna("").astype(str).str.strip()
     return a
+
+@st.cache_data(show_spinner=False, max_entries=2)
+def _allocation_data_cached(stamp):
+    return _allocation_data_uncached()
+
+def allocation_data():
+    return _allocation_data_cached(_db_stamp())
 
 
 def _norm_col(value):
@@ -1272,7 +1326,7 @@ def save_payment(df_payment, file_name, sheet_name, period_type, period_label):
     return inserted, ""
 
 
-def payment_data():
+def _payment_data_uncached():
     with db() as con:
         p=pd.read_sql_query("SELECT * FROM payments ORDER BY paid_date DESC, id DESC",con)
     if p.empty:
@@ -1283,6 +1337,13 @@ def payment_data():
     p["paid_date"]=pd.to_datetime(p["paid_date"],errors="coerce")
     p["paid_amount"]=pd.to_numeric(p["paid_amount"],errors="coerce").fillna(0.0)
     return p
+
+@st.cache_data(show_spinner=False, max_entries=2)
+def _payment_data_cached(stamp):
+    return _payment_data_uncached()
+
+def payment_data():
+    return _payment_data_cached(_db_stamp())
 
 
 def _normalise_mobile(value):
@@ -1342,13 +1403,13 @@ def import_pd_dialer(df_dialer, file_name, sheet_name):
     mapped = int((work['loan_id'] != '').sum())
     unmatched = int(len(work) - mapped)
     now = datetime.now().isoformat(timespec='seconds')
-    rows = []
-    for _, r in work.iterrows():
-        key_text = '|'.join(str(r[c]) for c in ['call_start_date','agent','phone_number','call_status','disposition'])
-        record_key = hashlib.sha256((file_name + '|' + key_text).encode('utf-8')).hexdigest()
-        rows.append((record_key, r['loan_id'], r['phone_number'], r['mobile_norm'], r['report_date'],
-                     r['call_start_date'], r['agent'], r['agent_full_name'], r['call_type'],
-                     r['call_status'], r['disposition_type'], r['disposition'], file_name, now))
+    keys = (file_name + '|' + work['call_start_date'] + '|' + work['agent'] + '|' +
+            work['phone_number'] + '|' + work['call_status'] + '|' + work['disposition'])
+    record_keys = [hashlib.sha256(k.encode('utf-8')).hexdigest() for k in keys]
+    rows = list(zip(record_keys, work['loan_id'], work['phone_number'], work['mobile_norm'],
+                    work['report_date'], work['call_start_date'], work['agent'], work['agent_full_name'],
+                    work['call_type'], work['call_status'], work['disposition_type'], work['disposition'],
+                    [file_name] * len(work), [now] * len(work)))
     with db() as con:
         before = con.execute('SELECT COUNT(*) FROM pd_dialer_calls').fetchone()[0]
         con.executemany("""INSERT OR IGNORE INTO pd_dialer_calls(
@@ -1414,12 +1475,19 @@ def save_removed_cases(df_removed, file_name, sheet_name):
     return len(rows), ""
 
 
-def removed_cases_data():
+def _removed_cases_data_uncached():
     with db() as con:
         r = pd.read_sql_query("SELECT * FROM removed_cases ORDER BY removed_date DESC, loan_id", con)
     if not r.empty:
         r["loan_id"] = r["loan_id"].fillna("").astype(str).str.strip()
     return r
+
+@st.cache_data(show_spinner=False, max_entries=2)
+def _removed_cases_data_cached(stamp):
+    return _removed_cases_data_uncached()
+
+def removed_cases_data():
+    return _removed_cases_data_cached(_db_stamp())
 
 
 for _kind, _msg in st.session_state.pop("import_report", []):
@@ -1597,8 +1665,7 @@ with db() as con:
     pd_mapped_count = con.execute("SELECT COUNT(*) FROM pd_dialer_calls WHERE loan_id <> ''").fetchone()[0]
 st.sidebar.caption(f"📞 PD Dialer calls: {pd_call_count:,} ({pd_mapped_count:,} mapped)")
 
-# Read the shared database on every run. This is intentionally NOT session-only.
-shared_df = db_data()
+# Shared database (cached by file stamp, so every session still sees the latest data).
 if shared_df.empty:
     st.sidebar.caption("⚪ Shared CRM database is empty — import an Excel response dump to begin")
 else:
@@ -1679,7 +1746,7 @@ page = st.sidebar.radio("CRM Modules", allowed_pages)
 
 # Dashboard/report data comes from the shared SQLite database so every
 # laptop/browser session sees the same imported CRM records.
-df = db_data()
+df = shared_df.copy()
 
 if df.empty and alloc_df.empty:
     st.info("📥 Upload a Disposition Raw Dump and/or Allocation file from the sidebar to begin.")
@@ -1787,6 +1854,39 @@ def excel_download(label, filename, sheets, key):
         use_container_width=True, key=key
     )
     st.markdown("</div>", unsafe_allow_html=True)
+
+
+DPD_BUCKET_BINS = [-1, 30, 60, 90, 120, 150, 180, 240, 300, 10**7]
+DPD_BUCKET_LABELS = ["0-30", "31-60", "61-90", "91-120", "121-150", "151-180", "181-240", "241-300", "300+"]
+
+def build_dpd_bucket_mis(q):
+    """DPD bucket-wise Allocation MIS: cases, value, dialing, connectivity and paid."""
+    cols = ["DPD Bucket","Cases","% of Cases","Allocation Value","Total Debt","Avg Debt per Case",
+            "Dialed","Dialed %","Connected","Connected %","Paid Cases","Paid %","Paid Value"]
+    if q is None or q.empty:
+        return pd.DataFrame(columns=cols)
+    d = q.copy()
+    d["DPD Bucket"] = pd.cut(pd.to_numeric(d["dpd"], errors="coerce").fillna(0),
+                             bins=DPD_BUCKET_BINS, labels=DPD_BUCKET_LABELS)
+    g = d.groupby("DPD Bucket", observed=False).agg(
+        Cases=("loan_id", "nunique"),
+        **{"Allocation Value": ("amount_to_pay", "sum"), "Total Debt": ("total_debt", "sum")},
+        Dialed=("Dialed_Flag", "sum"), Connected=("Connected_Flag", "sum"),
+        **{"Paid Cases": ("Paid_Flag", "sum"), "Paid Value": ("Paid_Value", "sum")},
+    ).reset_index()
+    g["DPD Bucket"] = g["DPD Bucket"].astype(str)
+    tot = {"DPD Bucket": "TOTAL"}
+    for c in ["Cases","Allocation Value","Total Debt","Dialed","Connected","Paid Cases","Paid Value"]:
+        tot[c] = g[c].sum()
+    g = pd.concat([g, pd.DataFrame([tot])], ignore_index=True)
+    total_cases = float(tot["Cases"]) or 1.0
+    g["% of Cases"] = (g["Cases"] / total_cases * 100).round(1)
+    g["Avg Debt per Case"] = (g["Total Debt"] / g["Cases"].replace(0, np.nan)).fillna(0).round(0)
+    for num, pct in [("Dialed","Dialed %"),("Connected","Connected %"),("Paid Cases","Paid %")]:
+        g[pct] = (g[num] / g["Cases"].replace(0, np.nan) * 100).fillna(0).round(1)
+    for c in ["Cases","Dialed","Connected","Paid Cases"]:
+        g[c] = g[c].astype(int)
+    return g[cols]
 
 
 def build_allocation_view(allocations, call_df, payments=None):
@@ -1996,7 +2096,14 @@ def pipeline_strip():
 pipeline_strip()
 
 # Build the allocation/call/payment reconciliation once, before any module uses it.
-alloc_view = build_allocation_view(alloc_active, x, pay_df)
+# Cached: recomputed only when the database or the sidebar filters change.
+@st.cache_data(show_spinner="Building allocation view...", max_entries=4)
+def _cached_alloc_view(key, _alloc_active, _x, _pay):
+    return build_allocation_view(_alloc_active, _x, _pay)
+
+alloc_view = _cached_alloc_view(
+    (_db_stamp(), bool(exclude_removed), user["role"], user["name"], tuple(agent_filter), tuple(disp_filter)),
+    alloc_active, x, pay_df)
 av = alloc_view.copy()
 
 # ---------------------------
@@ -2070,8 +2177,24 @@ elif page == "📋 Allocation MIS":
         for money_col in ["Allocation Value","Total Debt","Paid Value"]:
             show[money_col]=show[money_col].map(lambda v:f"₹{float(v):,.2f}")
         st.dataframe(show,use_container_width=True,hide_index=True)
+        section_title("📊 DPD Bucket-wise Allocation MIS","Cases, allocation value, dialing, connectivity and paid by DPD bucket.")
+        dpd_mis=build_dpd_bucket_mis(q)
+        if not dpd_mis.empty:
+            tr=dpd_mis[dpd_mis["DPD Bucket"]=="TOTAL"].iloc[0]
+            k1,k2,k3,k4=st.columns(4)
+            k1.markdown(kpi("Allocated Cases",f"{int(tr['Cases']):,}","Unique Loan IDs"),unsafe_allow_html=True)
+            k2.markdown(kpi("Total Debt",f"₹{tr['Total Debt']/10000000:,.2f} Cr","Outstanding"),unsafe_allow_html=True)
+            k3.markdown(kpi("Dialed",f"{tr['Dialed %']:.1f}%",f"{int(tr['Dialed']):,} cases"),unsafe_allow_html=True)
+            k4.markdown(kpi("Paid",f"{tr['Paid %']:.1f}%",f"{int(tr['Paid Cases']):,} cases"),unsafe_allow_html=True)
+            dpd_show=dpd_mis.copy()
+            for money_col in ["Allocation Value","Total Debt","Avg Debt per Case","Paid Value"]:
+                dpd_show[money_col]=dpd_show[money_col].map(lambda v:f"₹{float(v):,.0f}")
+            for pct_col in ["% of Cases","Dialed %","Connected %","Paid %"]:
+                dpd_show[pct_col]=dpd_show[pct_col].map(lambda v:f"{float(v):.1f}%")
+            st.dataframe(dpd_show,use_container_width=True,hide_index=True)
+            st.bar_chart(dpd_mis[dpd_mis["DPD Bucket"]!="TOTAL"].set_index("DPD Bucket")["Cases"])
         disp_q=q[q["Disposition_Flag"]].groupby("Latest_Disposition_Group").agg(Count=("loan_id","nunique"),Value=("amount_to_pay","sum")).reset_index().rename(columns={"Latest_Disposition_Group":"Disposition"})
-        excel_download("📥 Download Allocation MIS Excel","TrustPaisa_Allocation_MIS.xlsx",[("Allocation MIS",show),("Disposition Value",disp_q)],"export_alloc_mis")
+        excel_download("📥 Download Allocation MIS Excel","TrustPaisa_Allocation_MIS.xlsx",[("DPD Bucket MIS",dpd_mis),("Allocation MIS",show),("Disposition Value",disp_q)],"export_alloc_mis")
 
 # ---------------------------
 # Agent Performance
@@ -2883,7 +3006,8 @@ elif page == "🩺 Data Health Check":
 elif page == "📦 Raw Data":
     module_header("CRM Raw Data","📦","Complete filtered CRM dataset for operational review and export.",["RAW","EXPORT"])
     raw_export = x.sort_values("timestamp",ascending=False)
-    st.dataframe(raw_export,use_container_width=True,hide_index=True)
+    st.caption(f"Showing the latest {min(len(raw_export),5000):,} of {len(raw_export):,} records on screen. The Excel download contains all records.")
+    st.dataframe(raw_export.head(5000),use_container_width=True,hide_index=True)
     section_title("📥 Excel Export","Download the current module view as a formatted workbook.")
     excel_download("📥 Download Raw CRM Data Excel", "TrustPaisa_CRM_Raw_Data.xlsx", [("CRM Data", raw_export)], "export_raw")
 
