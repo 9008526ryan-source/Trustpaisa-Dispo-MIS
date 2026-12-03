@@ -1798,7 +1798,7 @@ st.markdown(
 def kpi(label, value, small):
     return f'<div class="kpi"><div class="label">{label}</div><div class="value">{value}</div><div class="small">{small}</div></div>'
 
-def excel_download(label, filename, sheets, key):
+def _build_excel_bytes(sheets):
     """Create a professionally formatted, module-specific Excel workbook."""
     bio = BytesIO()
     with pd.ExcelWriter(bio, engine="openpyxl") as writer:
@@ -1843,17 +1843,40 @@ def excel_download(label, filename, sheets, key):
                 for cell in row:
                     if hasattr(cell.value, "strftime"):
                         cell.number_format = "dd-mm-yyyy hh:mm:ss"
+    return bio.getvalue()
 
+_XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+def excel_download(label, filename, sheets, key):
+    """Lazy Excel export.
+
+    The workbook is only built when the user clicks "Prepare", NOT on every
+    Streamlit rerun. Building openpyxl workbooks on every rerun (including the
+    full-CRM export in the sidebar) was exhausting the Streamlit Cloud memory
+    limit and killing the app. Only one prepared file is kept in the session.
+    """
     st.markdown(
         f'<div class="tp-export"><div class="tp-export-title">📥 Excel Export · {filename}</div>',
         unsafe_allow_html=True
     )
-    st.download_button(
-        label, bio.getvalue(), filename,
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        use_container_width=True, key=key
-    )
+    ready_key = f"_xl_{key}"
+    sig = (filename, tuple(-1 if f is None else len(f) for _, f in sheets))
+    ready = st.session_state.get(ready_key)
+
+    if ready and ready["sig"] == sig:
+        st.download_button(
+            label, ready["bytes"], filename, _XLSX_MIME,
+            use_container_width=True, key=key, on_click="ignore"
+        )
+    else:
+        if st.button(f"⚙️ Prepare: {label}", key=f"{key}_prep", use_container_width=True):
+            for k in [k for k in st.session_state.keys() if str(k).startswith("_xl_")]:
+                del st.session_state[k]          # keep only one file in memory
+            with st.spinner("Building Excel file..."):
+                st.session_state[ready_key] = {"sig": sig, "bytes": _build_excel_bytes(sheets)}
+            st.rerun()
     st.markdown("</div>", unsafe_allow_html=True)
+
 
 
 DPD_BUCKET_BINS = [-1, 30, 60, 90, 120, 150, 180, 240, 300, 10**7]
